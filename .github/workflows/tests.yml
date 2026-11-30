@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        kirby: ['^4.0', '^5.0']
+        kirby: ['^6.0']
 
     steps:
       - uses: actions/checkout@v4
