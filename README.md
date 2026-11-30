@@ -22,7 +22,7 @@ the browser. No SSH, no FTP client, no tailing logs on a server console.
 
 ## Requirements
 
-- Kirby CMS >= 4.0
+- Kirby CMS 6 (for Kirby 4 and 5, use the 1.x releases)
 - PHP >= 8.3
 
 ## Installation

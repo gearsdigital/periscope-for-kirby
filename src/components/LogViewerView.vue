@@ -313,13 +313,7 @@ export default {
     }
   },
 
-  // Vue 3 + Vue 2 Kompatibilität (Kirby-Panel-Version je nach Umgebung).
   beforeUnmount() {
-    this.setupTimer(false);
-    clearTimeout(this.copiedTimer);
-    clearTimeout(this.copiedVisibleTimer);
-  },
-  beforeDestroy() {
     this.setupTimer(false);
     clearTimeout(this.copiedTimer);
     clearTimeout(this.copiedVisibleTimer);
