@@ -103,6 +103,23 @@ function clampEntries(int $entries): int
 }
 
 /**
+ * Detects gzip-compressed files by their magic bytes (not the extension,
+ * so `access.log.1` that happens to be compressed is handled too).
+ */
+function isGzip(string $path): bool
+{
+    $handle = @fopen($path, 'rb');
+    if ($handle === false) {
+        return false;
+    }
+
+    $magic = fread($handle, 2);
+    fclose($handle);
+
+    return $magic === "\x1f\x8b";
+}
+
+/**
  * Reads up to $maxBytes from the end of the file without loading the whole
  * file into memory - chunked, backwards from the end. `truncated` indicates
  * whether older data remains before the read window.
@@ -111,6 +128,10 @@ function clampEntries(int $entries): int
  */
 function readTailChunk(string $path, int $maxBytes): array
 {
+    if (isGzip($path)) {
+        return readGzipTail($path, $maxBytes);
+    }
+
     $handle = @fopen($path, 'rb');
     if ($handle === false) {
         return ['text' => '', 'truncated' => false];
@@ -132,6 +153,45 @@ function readTailChunk(string $path, int $maxBytes): array
     fclose($handle);
 
     return ['text' => $buffer, 'truncated' => $pos > 0];
+}
+
+/**
+ * Gzip streams can't be read backwards, so the whole file is decompressed
+ * as a stream, keeping only the newest $maxBytes in memory.
+ *
+ * @return array{text: string, truncated: bool}
+ */
+function readGzipTail(string $path, int $maxBytes): array
+{
+    $handle = function_exists('gzopen') ? @gzopen($path, 'rb') : false;
+    if ($handle === false) {
+        return ['text' => '', 'truncated' => false];
+    }
+
+    $buffer    = '';
+    $truncated = false;
+
+    while (gzeof($handle) === false) {
+        $data = @gzread($handle, 65536);
+        if ($data === false || $data === '') {
+            break; // corrupt or unexpectedly ended stream: keep what we have
+        }
+
+        $buffer .= $data;
+        if (strlen($buffer) > 2 * $maxBytes) {
+            $buffer    = substr($buffer, -$maxBytes);
+            $truncated = true;
+        }
+    }
+
+    gzclose($handle);
+
+    if (strlen($buffer) > $maxBytes) {
+        $buffer    = substr($buffer, -$maxBytes);
+        $truncated = true;
+    }
+
+    return ['text' => $buffer, 'truncated' => $truncated];
 }
 
 /**
@@ -253,26 +313,68 @@ function entryIndexBefore(array $entries, string $raw): ?int
     return null;
 }
 
+/**
+ * Maps the many spellings of log levels onto our six levels.
+ */
+function normalizeLevel(string $token): ?string
+{
+    return match (strtolower(rtrim($token, '0..9'))) {
+        'emergency', 'emerg', 'alert', 'critical', 'crit', 'fatal' => 'critical',
+        'error', 'err', 'exception', 'severe'                       => 'error',
+        'warning', 'warn'                                           => 'warning',
+        'notice', 'deprecated'                                      => 'notice',
+        'info', 'information', 'informational'                      => 'info',
+        'debug', 'trace'                                            => 'debug',
+        default                                                     => null,
+    };
+}
+
+/**
+ * Detects the level of an entry from its first line. Known formats are
+ * matched first, by position; only then a standalone level keyword - the
+ * leftmost one, so `INFO: no ERRORs found` is info, not error.
+ */
 function detectLevel(string $header): string
 {
-    static $map = [
-        'EMERGENCY' => 'critical',
-        'ALERT'     => 'critical',
-        'CRITICAL'  => 'critical',
-        'FATAL'     => 'critical',
-        'ERROR'     => 'error',
-        'EXCEPTION' => 'error',
-        'WARNING'   => 'warning',
-        'WARN'      => 'warning',
-        'NOTICE'    => 'notice',
-        'INFO'      => 'info',
-        'DEBUG'     => 'debug',
-    ];
+    // Monolog: "[...] channel.LEVEL: message"
+    if (preg_match('/(?:^|[\s\]])[\w-]+\.(EMERGENCY|ALERT|CRITICAL|ERROR|WARNING|NOTICE|INFO|DEBUG):/', $header, $m)) {
+        return normalizeLevel($m[1]);
+    }
 
-    foreach ($map as $needle => $level) {
-        if (stripos($header, $needle) !== false) {
-            return $level;
-        }
+    // PHP error_log: "PHP Fatal error:", "PHP Warning:", "PHP Deprecated:", ...
+    if (preg_match('/\bPHP (Fatal error|Parse error|Recoverable fatal error|Catchable fatal error|Core error|Compile error|Core warning|Compile warning|Warning|Notice|Deprecated|Strict Standards)\b/i', $header, $m)) {
+        $kind = strtolower($m[1]);
+
+        return match (true) {
+            str_contains($kind, 'fatal'), str_contains($kind, 'parse'), str_ends_with($kind, ' error') => 'critical',
+            str_contains($kind, 'warning') => 'warning',
+            default                        => 'notice', // Notice, Deprecated, Strict Standards
+        };
+    }
+
+    // Apache/nginx error log: "[core:error]", "[php:warn]", "[error]"
+    if (preg_match('/\[(?:[\w-]*:)?(emerg|alert|crit|error|warn|notice|info|debug|trace\d?)\]/i', $header, $m)) {
+        return normalizeLevel($m[1]);
+    }
+
+    // logfmt: "level=error"
+    if (preg_match('/\blevel=["\']?(\w+)/i', $header, $m) && ($level = normalizeLevel($m[1])) !== null) {
+        return $level;
+    }
+
+    // Leftmost uppercase level keyword ("[...] ERROR something")
+    if (preg_match('/\b(EMERGENCY|ALERT|CRITICAL|FATAL|ERROR|EXCEPTION|WARNING|WARN|NOTICE|INFO|DEBUG)\b/', $header, $m)) {
+        return normalizeLevel($m[1]);
+    }
+
+    // Exception/error class names, e.g. "Kirby\Exception\NotFoundException: ..."
+    if (preg_match('/[A-Za-z]+(?:Exception|Error)\b/', $header)) {
+        return 'error';
+    }
+
+    // Leftmost level keyword in any case
+    if (preg_match('/\b(emergency|alert|critical|fatal|error|exception|warning|warn|notice|info|debug)\b/i', $header, $m)) {
+        return normalizeLevel($m[1]);
     }
 
     return 'plain';
