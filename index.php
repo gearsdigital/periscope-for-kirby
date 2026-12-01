@@ -121,8 +121,7 @@ Kirby::plugin('gearsdigital/periscope', [
                 'method'  => 'GET',
                 'auth'    => false,
                 'action'  => function (string $id) {
-                    $user = kirby()->user();
-                    if ($user === null || $user->role()->permissions()->for('access', 'panel') === false) {
+                    if (canAccessLogs(kirby()->user()) === false) {
                         throw new PermissionException(t('periscope.accessDenied', 'Access denied.'));
                     }
 
@@ -142,6 +141,12 @@ Kirby::plugin('gearsdigital/periscope', [
                 'pattern' => 'log-viewer/files/(:any)',
                 'method'  => 'GET',
                 'action'  => function (string $id) {
+                    // The area permission (`access.log-viewer`) only hides the
+                    // menu and view - the API has to check it as well.
+                    if (canAccessLogs(kirby()->user()) === false) {
+                        throw new PermissionException(t('periscope.accessDenied', 'Access denied.'));
+                    }
+
                     $file = resolveFile($id);
                     $path = $file['path'];
 

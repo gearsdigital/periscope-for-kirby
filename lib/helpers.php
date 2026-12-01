@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Gearsdigital\Periscope;
 
+use Kirby\Cms\User;
 use Kirby\Exception\NotFoundException;
 use Kirby\Toolkit\Str;
 
@@ -76,6 +77,24 @@ function addFile(array &$files, array &$usedIds, string $label, string $path, ?s
         'path'     => $path,
         'minLevel' => $minLevel,
     ];
+}
+
+/**
+ * Whether the user may use the log viewer at all: logged in, Panel access
+ * and the area permission `access.log-viewer` (which Kirby registers
+ * automatically for every custom area, default true - roles can switch it
+ * off in their blueprint).
+ */
+function canAccessLogs(?User $user): bool
+{
+    if ($user === null) {
+        return false;
+    }
+
+    $permissions = $user->role()->permissions();
+
+    return $permissions->for('access', 'panel') === true
+        && $permissions->for('access', 'log-viewer', true) === true;
 }
 
 /**
