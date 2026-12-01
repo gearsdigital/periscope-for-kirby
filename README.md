@@ -119,6 +119,7 @@ to least severe: `critical`, `error`, `warning`, `notice`, `info`, `debug`.
 | `minLevel` | `null` | Global minimum log level (see above), overridable per file/folder |
 | `clearable` | `false` | Allow clearing log files from the panel, overridable per file/folder |
 | `badge` | `'error'` | Minimum level counted as an unseen error in the menu, `false` to disable |
+| `badgeCache` | `60` | Seconds the unseen counts are cached per user, `0` to disable the cache |
 | `notify` | `null` | Notification channels for `kirby periscope:notify` (see [Notifications](#notifications)) |
 | `stateRoot` | `site/cache/periscope` | Where unseen/notification cursors are stored (string or closure) |
 
@@ -252,6 +253,12 @@ e.g. `Logs (3)`. The file selector shows the count per file. The first visit
 only records where each file ends, so existing history doesn't count. Files
 that appear later (like a new daily log) are counted from their start. Set
 `'badge' => false` to disable the counter.
+
+The counter runs on every Panel page, so it's kept cheap: the counts are
+cached per user for `badgeCache` seconds (default 60), and each changed
+file is read at most 256 KB back. New errors can therefore take up to a
+minute to show up, and with more new data than that, only the newest
+256 KB are counted. Opening a file resets its count right away.
 
 ## Notifications
 

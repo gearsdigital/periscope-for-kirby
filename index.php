@@ -44,6 +44,7 @@ Kirby::plugin('gearsdigital/periscope', [
         'maxEntries'     => 2000,
         'minLevel'       => null,
         'badge'          => 'error',
+        'badgeCache'     => 60,
         'clearable'      => false,
         'notify'         => null,
         'stateRoot'      => null,

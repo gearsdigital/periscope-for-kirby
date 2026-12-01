@@ -60,6 +60,18 @@ function seenStateName(User $user): string
     return 'seen-' . preg_replace('/[^a-zA-Z0-9_-]/', '', $user->id());
 }
 
+function countsStateName(User $user): string
+{
+    return 'counts-' . preg_replace('/[^a-zA-Z0-9_-]/', '', $user->id());
+}
+
+/**
+ * How much of a changed file the unseen counter reads at most. It runs on
+ * every Panel page, so a fast-growing log must not make the Panel slow; with
+ * more new data than this, only the newest part is counted.
+ */
+const UNSEEN_MAX_BYTES = 256_000;
+
 /**
  * The current end of a file, or null if it doesn't exist.
  *
@@ -144,6 +156,10 @@ function newEntriesSince(string $path, array $cursor, ?string $minLevel, int $ma
  * ends - existing history doesn't count as "new". Files that appear later
  * (e.g. a new daily log) are counted from their start.
  *
+ * This runs on every Panel page, so the result is cached per user for
+ * `badgeCache` seconds (default 60, 0 = off) and each changed file is read
+ * at most UNSEEN_MAX_BYTES back.
+ *
  * @return array<string, int>
  */
 function unseenCounts(User $user, array $files): array
@@ -151,6 +167,16 @@ function unseenCounts(User $user, array $files): array
     $level = kirby()->option('gearsdigital.periscope.badge', 'error');
     if (is_string($level) === false || in_array($level, LEVELS, true) === false) {
         return [];
+    }
+
+    $ttl = (int)kirby()->option('gearsdigital.periscope.badgeCache', 60);
+
+    if ($ttl > 0) {
+        $cached = readState(countsStateName($user));
+
+        if (is_array($cached['counts'] ?? null) && (int)($cached['at'] ?? 0) > time() - $ttl) {
+            return array_intersect_key($cached['counts'], array_flip(array_column($files, 'id')));
+        }
     }
 
     $name        = seenStateName($user);
@@ -175,7 +201,7 @@ function unseenCounts(User $user, array $files): array
             continue;
         }
 
-        $new   = newEntriesSince($path, $cursor ?? [], stricterLevel($file['minLevel'] ?? null, $level), 1_000_000);
+        $new   = newEntriesSince($path, $cursor ?? [], stricterLevel($file['minLevel'] ?? null, $level), UNSEEN_MAX_BYTES);
         $count = count($new['entries']);
 
         if ($count > 0) {
@@ -185,6 +211,10 @@ function unseenCounts(User $user, array $files): array
 
     if ($initialized === false) {
         writeState($name, $state);
+    }
+
+    if ($ttl > 0) {
+        writeState(countsStateName($user), ['at' => time(), 'counts' => $counts]);
     }
 
     return $counts;
@@ -205,6 +235,9 @@ function markSeen(User $user, array $file): void
 
     $state[$file['path']] = $current;
     writeState($name, $state);
+
+    // The cached counts still include this file
+    @unlink(stateRoot() . '/' . countsStateName($user) . '.json');
 }
 
 /**

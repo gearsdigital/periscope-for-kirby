@@ -33,7 +33,8 @@ final class AlertsTest extends \KirbyTestCase
     {
         return $this->kirbyWithUsers([
             'gearsdigital.periscope.files'     => [['label' => 'App', 'path' => $this->log]],
-            'gearsdigital.periscope.stateRoot' => $this->dir . '/state',
+            'gearsdigital.periscope.stateRoot'  => $this->dir . '/state',
+            'gearsdigital.periscope.badgeCache' => 0,
             ...$options,
         ]);
     }
@@ -125,6 +126,47 @@ final class AlertsTest extends \KirbyTestCase
         $counts = unseenCounts($user, accessibleFiles($user));
 
         $this->assertSame(1, $counts['daily-new-log']);
+    }
+
+    public function testUnseenCountsAreCachedPerUserUntilSeen(): void
+    {
+        $app   = $this->app(['gearsdigital.periscope.badgeCache' => 60]);
+        $user  = $app->user('editor@example.com');
+        $files = accessibleFiles($user);
+
+        unseenCounts($user, $files);
+        $this->append("[x] app.ERROR: one\n");
+        // Cached from the first call: the new error isn't counted yet
+        $this->assertSame([], unseenCounts($user, $files));
+
+        // Seeing a file drops the cache
+        markSeen($user, $files[0]);
+        $this->append("[x] app.ERROR: two\n");
+        $this->assertSame(['app' => 1], unseenCounts($user, $files));
+        $this->assertSame(['app' => 1], unseenCounts($user, $files));
+
+        // Other users have their own cache
+        unseenCounts($app->user('admin@example.com'), $files);
+        $this->append("[x] app.ERROR: three\n");
+        $this->assertSame(['app' => 1], unseenCounts($user, $files));
+    }
+
+    public function testUnseenCountsReadAtMostTheNewestPartOfAFile(): void
+    {
+        $app   = $this->app();
+        $user  = $app->user('editor@example.com');
+        $files = accessibleFiles($user);
+
+        unseenCounts($user, $files);
+        $line = "[x] app.ERROR: " . str_repeat('x', 85) . "\n";
+        $this->append(str_repeat($line, 5000)); // ~500 KB, twice the limit
+
+        $count = unseenCounts($user, $files)['app'];
+        $max   = intdiv(UNSEEN_MAX_BYTES, strlen($line));
+
+        // Only the newest UNSEEN_MAX_BYTES are parsed; the cut-off first line is dropped
+        $this->assertLessThanOrEqual($max, $count);
+        $this->assertGreaterThanOrEqual($max - 1, $count);
     }
 
     public function testNotifyRequiresAChannel(): void
