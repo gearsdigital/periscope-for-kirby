@@ -5,6 +5,15 @@
         {{ $t("periscope.logs") }}
         <template #buttons>
           <k-button
+            v-if="meta && meta.clearable"
+            icon="trash"
+            theme="negative"
+            :disabled="loading"
+            @click="confirmClear"
+          >
+            {{ $t("periscope.clear") }}
+          </k-button>
+          <k-button
             icon="copy"
             :disabled="filteredEntries.length === 0"
             @click="copyVisible"
@@ -44,7 +53,17 @@
             class="k-log-viewer-field"
             :options="fileOptions"
             :value="selectedId"
-            @input="selectedId = $event"
+            @input="$event && (selectedId = $event)"
+          />
+
+          <k-select-field
+            v-if="hasTimestamps || period"
+            name="log-viewer-period"
+            :label="$t('periscope.period')"
+            class="k-log-viewer-field k-log-viewer-field--narrow"
+            :options="periodOptions"
+            :value="period"
+            @input="period = Number($event)"
           />
 
           <k-select-field
@@ -53,7 +72,7 @@
             class="k-log-viewer-field k-log-viewer-field--narrow"
             :options="limitFieldOptions"
             :value="limit"
-            @input="limit = Number($event)"
+            @input="$event && (limit = Number($event))"
           />
 
           <label class="k-log-viewer-autorefresh">
@@ -80,28 +99,32 @@
 
         <k-box v-if="error" theme="negative" :text="error" />
 
-        <div v-if="entries.length > 0" class="k-log-viewer-filters">
+        <div class="k-log-viewer-filters">
           <div class="k-log-viewer-levels">
-            <button
-              type="button"
-              class="k-log-viewer-pill"
-              :class="{ 'k-log-viewer-pill--active': !activeLevel }"
-              @click="activeLevel = null"
-            >
-              {{ $t("periscope.all") }} <span class="k-log-viewer-pill-count">{{ entries.length }}</span>
-            </button>
-            <button
-              v-for="stat in levelStats"
-              :key="stat.level"
-              type="button"
-              class="k-log-viewer-pill"
-              :class="{ 'k-log-viewer-pill--active': activeLevel === stat.level }"
-              :data-theme="stat.theme"
-              @click="activeLevel = activeLevel === stat.level ? null : stat.level"
-            >
-              <k-icon v-if="stat.icon" :type="stat.icon" />
-              {{ stat.label }} <span class="k-log-viewer-pill-count">{{ stat.count }}</span>
-            </button>
+            <template v-if="entries.length > 0">
+              <button
+                type="button"
+                class="k-log-viewer-pill"
+                :class="{ 'k-log-viewer-pill--active': !activeLevel }"
+                :aria-pressed="!activeLevel"
+                @click="activeLevel = null"
+              >
+                {{ $t("periscope.all") }} <span class="k-log-viewer-pill-count">{{ entries.length }}</span>
+              </button>
+              <button
+                v-for="stat in levelStats"
+                :key="stat.level"
+                type="button"
+                class="k-log-viewer-pill"
+                :class="{ 'k-log-viewer-pill--active': activeLevel === stat.level }"
+                :aria-pressed="activeLevel === stat.level"
+                :data-theme="stat.theme"
+                @click="activeLevel = activeLevel === stat.level ? null : stat.level"
+              >
+                <k-icon v-if="stat.icon" :type="stat.icon" />
+                {{ stat.label }} <span class="k-log-viewer-pill-count">{{ stat.count }}</span>
+              </button>
+            </template>
           </div>
           <k-search-input
             :value="search"
@@ -113,7 +136,13 @@
         </div>
 
         <div class="k-log-viewer-content-wrapper">
-          <div ref="content" class="k-log-viewer-content" @scroll="onScroll">
+          <div
+            ref="content"
+            class="k-log-viewer-content"
+            :class="{ 'k-log-viewer-content--busy': loading && entries.length > 0 }"
+            :aria-busy="loading"
+            @scroll="onScroll"
+          >
             <button
               v-if="hasMore"
               type="button"
@@ -124,49 +153,78 @@
               {{ loadingMore ? $t("periscope.loading") : $t("periscope.loadOlder") }}
             </button>
 
-            <p v-if="!loading && entries.length === 0" class="k-log-viewer-empty">
-              {{ loading ? $t("periscope.loading") : $t("periscope.noEntries") }}
+            <p v-if="loading && entries.length === 0" class="k-log-viewer-empty">
+              {{ $t("periscope.loading") }}
             </p>
 
-            <div v-if="entries.length > 0 && filteredEntries.length === 0" class="k-log-viewer-empty">
-              {{ $t("periscope.noMatches") }}
-              <button type="button" class="k-log-viewer-reset" @click="resetFilters">
-                {{ $t("periscope.resetFilters") }}
-              </button>
+            <div v-else-if="!loading && filteredEntries.length === 0" class="k-log-viewer-empty">
+              <template v-if="hasActiveFilters">
+                {{ $t("periscope.noMatches") }}
+                <button type="button" class="k-log-viewer-reset" @click="resetFilters">
+                  {{ $t("periscope.resetFilters") }}
+                </button>
+              </template>
+              <template v-else>
+                {{ $t("periscope.noEntries") }}
+              </template>
             </div>
 
-            <div
-              v-for="entry in filteredEntries"
-              :key="entry._id"
-              class="k-log-viewer-entry"
-              :class="{ 'k-log-viewer-entry--critical': entry.level === 'critical' }"
-              :data-theme="levelMeta(entry.level).theme"
-            >
-              <k-icon
-                v-if="levelMeta(entry.level).icon"
-                :type="levelMeta(entry.level).icon"
-                class="k-log-viewer-level-icon"
-              />
-              <button
-                type="button"
-                class="k-log-viewer-copy"
-                :title="$t('periscope.copyEntry')"
-                @click="copyEntry(entry)"
+            <template v-for="row in rows" :key="row.entry._id">
+              <div v-if="row.dayLabel" class="k-log-viewer-day">{{ row.dayLabel }}</div>
+              <div
+                class="k-log-viewer-entry"
+                :class="{
+                  'k-log-viewer-entry--critical': row.entry.level === 'critical',
+                  'k-log-viewer-entry--highlight': row.entry.hash === highlightedHash
+                }"
+                :data-theme="levelMeta(row.entry.level).theme"
+                :data-hash="row.entry.hash"
               >
-                <k-icon :type="copiedId === entry._id ? 'check' : 'copy'" />
-              </button>
-              <div class="k-log-viewer-entry-body">
-                <pre class="k-log-viewer-entry-text"><span v-if="entry.tsPart" class="k-log-viewer-ts">{{ entry.tsPart }}</span>{{ entry.headerRest }}<template v-if="!isCollapsible(entry) || isExpanded(entry)">{{ entry.tailLines }}</template></pre>
-                <button
-                  v-if="isCollapsible(entry)"
-                  type="button"
-                  class="k-log-viewer-toggle"
-                  @click="toggleExpand(entry)"
-                >
-                  {{ isExpanded(entry) ? $t("periscope.collapse") : $t("periscope.showMoreLines", { count: entry.lineCount - 1 }) }}
-                </button>
+                <k-icon
+                  v-if="levelMeta(row.entry.level).icon"
+                  :type="levelMeta(row.entry.level).icon"
+                  class="k-log-viewer-level-icon"
+                />
+                <div class="k-log-viewer-entry-body">
+                  <pre class="k-log-viewer-entry-text"><span v-if="row.entry.tsPart" class="k-log-viewer-ts">{{ row.entry.tsPart }}</span>{{ row.entry.headerRest }}<template v-if="!isCollapsible(row.entry) || isExpanded(row.entry)">{{ row.entry.tailLines }}</template></pre>
+                  <button
+                    v-if="isCollapsible(row.entry)"
+                    type="button"
+                    class="k-log-viewer-toggle"
+                    :aria-expanded="isExpanded(row.entry)"
+                    @click="toggleExpand(row.entry)"
+                  >
+                    {{ toggleLabel(row.entry) }}
+                  </button>
+                </div>
+                <time
+                  v-if="row.entry.timeMs !== null"
+                  class="k-log-viewer-rel"
+                  :datetime="row.entry.time"
+                  :title="formatDate(row.entry.time)"
+                >{{ relativeTime(row.entry.timeMs) }}</time>
+                <div class="k-log-viewer-actions">
+                  <button
+                    type="button"
+                    class="k-log-viewer-action"
+                    :title="$t('periscope.copyLink')"
+                    :aria-label="$t('periscope.copyLink')"
+                    @click="copyLink(row.entry)"
+                  >
+                    <k-icon :type="copiedLinkId === row.entry._id ? 'check' : 'url'" />
+                  </button>
+                  <button
+                    type="button"
+                    class="k-log-viewer-action"
+                    :title="$t('periscope.copyEntry')"
+                    :aria-label="$t('periscope.copyEntry')"
+                    @click="copyEntry(row.entry)"
+                  >
+                    <k-icon :type="copiedId === row.entry._id ? 'check' : 'copy'" />
+                  </button>
+                </div>
               </div>
-            </div>
+            </template>
           </div>
 
           <button
@@ -195,10 +253,28 @@ const LEVEL_META = {
 };
 
 const COLLAPSE_THRESHOLD = 8;
-// Erkennt die führende "[...]"-Kopfzeile (Zeitstempel), gleiche Idee wie
-// isEntryHeader() serverseitig – hier nur fürs Absetzen der Optik, keine
-// Zerlegungslogik.
-const HEADER_PATTERN = /^(\[[^\]\n]*\])(.*)$/;
+// Leading timestamp - "[...]" or ISO-like date - same idea as
+// isEntryHeader() server-side; only used to style it, not for parsing.
+const HEADER_PATTERN = /^(\[[^\]\n]*\]|\d{4}[-/]\d{2}[-/]\d{2}[ T][\d:.,]+(?:Z|[+-]\d{2}:?\d{2})?)(.*)$/;
+// Time range filter, in seconds (0 = everything)
+const PERIODS = [
+  { value: 0, key: "all" },
+  { value: 3600, key: "hour" },
+  { value: 86400, key: "day" },
+  { value: 604800, key: "week" },
+  { value: 2592000, key: "month" },
+];
+// How many pages "load older" may fetch while looking for a linked entry
+const MAX_LINK_PAGES = 20;
+const RELATIVE_UNITS = [
+  ["year", 31536000],
+  ["month", 2592000],
+  ["week", 604800],
+  ["day", 86400],
+  ["hour", 3600],
+  ["minute", 60],
+  ["second", 1],
+];
 
 export default {
   name: "LogViewerView",
@@ -206,11 +282,12 @@ export default {
   props: {
     files: { type: Array, default: () => [] },
     defaultEntries: { type: Number, default: 200 },
+    initial: { type: Object, default: () => ({}) },
   },
 
   data() {
     return {
-      selectedId: this.files[0]?.id ?? null,
+      selectedId: this.initial.file ?? this.files[0]?.id ?? null,
       limit: this.defaultEntries,
       limitOptions: [50, 100, 200, 500, 1000, 2000],
       entries: [],
@@ -221,21 +298,34 @@ export default {
       error: null,
       autoRefresh: false,
       timer: null,
+      reloadTimer: null,
+      loadedKey: null,
       copiedId: null,
+      copiedLinkId: null,
       copiedTimer: null,
       copiedVisible: false,
       copiedVisibleTimer: null,
       nextEntryId: 0,
       requestId: 0,
-      search: "",
-      activeLevel: null,
+      search: this.initial.q ?? "",
+      period: 0,
+      activeLevel: this.initial.level ?? null,
+      pendingEntry: this.initial.entry ?? null,
+      highlightedHash: null,
       expandedIds: [],
       isNearBottom: true,
       showJumpToLatest: false,
+      hasTimestamps: true,
+      unseen: Object.fromEntries(this.files.map((file) => [file.id, file.unseen || 0])),
+      now: Date.now(),
     };
   },
 
   computed: {
+    locale() {
+      return this.$panel.translation.code || "en";
+    },
+
     downloadUrl() {
       if (!this.selectedId) {
         return null;
@@ -248,24 +338,49 @@ export default {
     },
 
     fileOptions() {
-      return this.files.map((file) => ({ value: file.id, text: file.label }));
+      return this.files.map((file) => ({
+        value: file.id,
+        text:
+          this.unseen[file.id] > 0
+            ? `${file.label} · ${this.$t("periscope.unseen", { count: this.unseen[file.id] })}`
+            : file.label,
+      }));
     },
 
     limitFieldOptions() {
       return this.limitOptions.map((option) => ({ value: option, text: String(option) }));
     },
 
-    filteredEntries() {
-      const search = this.search.trim().toLowerCase();
+    periodOptions() {
+      return PERIODS.map((period) => ({
+        value: period.value,
+        text: this.$t(`periscope.period.${period.key}`),
+      }));
+    },
 
-      return this.entries.filter((entry) => {
-        if (this.activeLevel && entry.level !== this.activeLevel) {
-          return false;
+    hasActiveFilters() {
+      return Boolean(this.search.trim() || this.period || this.activeLevel);
+    },
+
+    // Search and time range are applied server-side (see load()); the level
+    // pills only filter what's loaded.
+    filteredEntries() {
+      if (!this.activeLevel) {
+        return this.entries;
+      }
+      return this.entries.filter((entry) => entry.level === this.activeLevel);
+    },
+
+    // Entries plus a day heading wherever the day changes
+    rows() {
+      let previousDay = null;
+
+      return this.filteredEntries.map((entry) => {
+        const showDay = entry.day !== null && entry.day !== previousDay;
+        if (entry.day !== null) {
+          previousDay = entry.day;
         }
-        if (search && !entry.raw.toLowerCase().includes(search)) {
-          return false;
-        }
-        return true;
+        return { entry, dayLabel: showDay ? this.formatDay(entry.timeMs) : null };
       });
     },
 
@@ -296,25 +411,35 @@ export default {
 
   watch: {
     selectedId() {
+      this.pendingEntry = null;
+      this.highlightedHash = null;
       this.resetFilters();
       this.reload();
     },
     limit() {
       this.reload();
     },
+    search() {
+      this.scheduleReload(300);
+    },
+    period() {
+      this.scheduleReload(0);
+    },
     autoRefresh(enabled) {
       this.setupTimer(enabled);
     },
   },
 
-  mounted() {
+  async mounted() {
     if (this.selectedId) {
-      this.reload();
+      await this.reload();
+      this.revealPendingEntry();
     }
   },
 
   beforeUnmount() {
     this.setupTimer(false);
+    clearTimeout(this.reloadTimer);
     clearTimeout(this.copiedTimer);
     clearTimeout(this.copiedVisibleTimer);
   },
@@ -327,11 +452,21 @@ export default {
 
     resetFilters() {
       this.search = "";
+      this.period = 0;
       this.activeLevel = null;
     },
 
     isCollapsible(entry) {
       return !this.search.trim() && entry.lineCount > COLLAPSE_THRESHOLD;
+    },
+
+    toggleLabel(entry) {
+      if (this.isExpanded(entry)) {
+        return this.$t("periscope.collapse");
+      }
+      return entry.details !== undefined
+        ? this.$t("periscope.showDetails")
+        : this.$t("periscope.showMoreLines", { count: entry.lineCount - 1 });
     },
 
     isExpanded(entry) {
@@ -344,13 +479,30 @@ export default {
         : [...this.expandedIds, entry._id];
     },
 
+    // Everything that decides which entries the server returns
+    filterKey() {
+      return JSON.stringify([this.selectedId, this.search.trim(), this.period, this.limit]);
+    },
+
+    // Debounced reload that skips itself if the same filters were loaded
+    // meanwhile (e.g. resetFilters() during a file switch already reloads).
+    scheduleReload(delay) {
+      clearTimeout(this.reloadTimer);
+      this.reloadTimer = setTimeout(() => {
+        if (this.filterKey() !== this.loadedKey) {
+          this.reload();
+        }
+      }, delay);
+    },
+
     reload() {
-      this.load(true, false);
+      clearTimeout(this.reloadTimer);
+      return this.load(true, false);
     },
 
     loadMore() {
       if (this.hasMore && !this.loadingMore) {
-        this.load(false, false);
+        return this.load(false, false);
       }
     },
 
@@ -370,6 +522,39 @@ export default {
       this.reload();
     },
 
+    toEntry(entry) {
+      const time = entry.time ? new Date(entry.time) : null;
+      let tsPart = "";
+      let headerRest;
+      let tailLines;
+
+      if (entry.details !== undefined) {
+        // JSON Lines entry: message as the headline, full object as details
+        tsPart = time ? `[${this.formatDate(entry.time)}]` : "";
+        headerRest = entry.message || entry.raw.slice(0, 200);
+        tailLines = `\n${entry.details}`;
+      } else {
+        const firstLineEnd = entry.raw.indexOf("\n");
+        const firstLine = firstLineEnd === -1 ? entry.raw : entry.raw.slice(0, firstLineEnd);
+        const headerMatch = firstLine.match(HEADER_PATTERN);
+
+        tsPart = headerMatch ? headerMatch[1] : "";
+        headerRest = headerMatch ? headerMatch[2] : firstLine;
+        tailLines = firstLineEnd === -1 ? "" : entry.raw.slice(firstLineEnd);
+      }
+
+      return {
+        ...entry,
+        _id: this.nextEntryId++,
+        lineCount: (headerRest + tailLines).split("\n").length,
+        tsPart,
+        headerRest,
+        tailLines,
+        timeMs: time ? time.getTime() : null,
+        day: time ? `${time.getFullYear()}-${time.getMonth()}-${time.getDate()}` : null,
+      };
+    },
+
     async load(reset, isAutoRefresh) {
       if (!this.selectedId) {
         return;
@@ -378,6 +563,7 @@ export default {
       if (reset) {
         this.loading = true;
         this.error = null;
+        this.loadedKey = this.filterKey();
       } else {
         this.loadingMore = true;
       }
@@ -388,36 +574,33 @@ export default {
       // duplicated/skipped entries once new lines get appended.
       const before = reset ? undefined : this.entries[0]?.raw;
       const requestId = ++this.requestId;
+      const fileId = this.selectedId;
 
       try {
-        const response = await this.$api.get(`log-viewer/files/${this.selectedId}`, {
+        const response = await this.$api.get(`log-viewer/files/${fileId}`, {
           limit: this.limit,
           before,
+          q: this.search.trim() || undefined,
+          period: this.period || undefined,
         });
 
-        // Zwischenzeitlich hat sich Datei/Limit geändert – diese Antwort ist veraltet.
+        // File/filters changed meanwhile - this response is stale.
         if (requestId !== this.requestId) {
           return;
         }
 
+        this.now = Date.now();
         this.meta = response;
-        const fetched = (response.entries || []).map((entry) => {
-          const firstLineEnd = entry.raw.indexOf("\n");
-          const firstLine = firstLineEnd === -1 ? entry.raw : entry.raw.slice(0, firstLineEnd);
-          const tailLines = firstLineEnd === -1 ? "" : entry.raw.slice(firstLineEnd);
-          const headerMatch = firstLine.match(HEADER_PATTERN);
-
-          return {
-            ...entry,
-            _id: this.nextEntryId++,
-            lineCount: entry.raw.split("\n").length,
-            tsPart: headerMatch ? headerMatch[1] : "",
-            headerRest: headerMatch ? headerMatch[2] : firstLine,
-            tailLines,
-          };
-        });
+        const fetched = (response.entries || []).map((entry) => this.toEntry(entry));
 
         if (reset) {
+          this.unseen[fileId] = 0;
+
+          // Unfiltered view decides whether the time range filter makes sense
+          if (!this.period && !this.search.trim()) {
+            this.hasTimestamps = fetched.some((entry) => entry.timeMs !== null);
+          }
+
           const wasNearBottom = this.isNearBottom;
           this.entries = fetched;
           this.hasMore = response.hasMore;
@@ -461,6 +644,68 @@ export default {
       }
     },
 
+    // Deep link: pages back until the linked entry is loaded, then scrolls
+    // it into view and highlights it.
+    async revealPendingEntry() {
+      for (let page = 0; this.pendingEntry; page++) {
+        const hash = this.pendingEntry;
+        const entry = this.entries.find((candidate) => candidate.hash === hash);
+
+        if (entry) {
+          this.pendingEntry = null;
+          this.highlightedHash = hash;
+          if (this.activeLevel && this.activeLevel !== entry.level) {
+            this.activeLevel = null;
+          }
+          if (!this.isExpanded(entry)) {
+            this.expandedIds = [...this.expandedIds, entry._id];
+          }
+          this.$nextTick(() => {
+            this.$refs.content
+              ?.querySelector(`[data-hash="${hash}"]`)
+              ?.scrollIntoView({ block: "center" });
+          });
+          return;
+        }
+
+        if (!this.hasMore || this.error || page >= MAX_LINK_PAGES) {
+          this.pendingEntry = null;
+          if (!this.error) {
+            this.error = this.$t("periscope.entryNotFound");
+          }
+          return;
+        }
+
+        await this.load(false, false);
+      }
+    },
+
+    confirmClear() {
+      // k-remove-dialog renders `text` as plain text, so no escaping needed
+      const label = this.meta?.label ?? "";
+
+      this.$panel.dialog.open({
+        component: "k-remove-dialog",
+        props: {
+          text: this.$t("periscope.clearConfirm", { file: label }),
+          submitButton: { text: this.$t("periscope.clear"), icon: "trash", theme: "negative" },
+        },
+        on: {
+          submit: async () => {
+            try {
+              await this.$api.post(`log-viewer/files/${this.selectedId}/clear`);
+              this.$panel.dialog.close();
+              this.$panel.notification.success({ message: this.$t("periscope.cleared") });
+              this.reload();
+            } catch (error) {
+              this.$panel.dialog.close();
+              this.error = error?.message || this.$t("periscope.clearFailed");
+            }
+          },
+        },
+      });
+    },
+
     setupTimer(enabled) {
       if (this.timer) {
         clearInterval(this.timer);
@@ -471,35 +716,54 @@ export default {
       }
     },
 
+    async writeClipboard(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (error) {
+        this.error = this.$t("periscope.clipboardError");
+        return false;
+      }
+    },
+
     async copyVisible() {
       if (this.filteredEntries.length === 0) {
         return;
       }
-      try {
-        const text = this.filteredEntries.map((entry) => entry.raw).join("\n\n");
-        await navigator.clipboard.writeText(text);
+      const text = this.filteredEntries.map((entry) => entry.raw).join("\n\n");
+      if (await this.writeClipboard(text)) {
         this.copiedVisible = true;
         clearTimeout(this.copiedVisibleTimer);
         this.copiedVisibleTimer = setTimeout(() => {
           this.copiedVisible = false;
         }, 1500);
-      } catch (error) {
-        this.error = this.$t("periscope.clipboardError");
       }
     },
 
+    flashCopied(key, entry) {
+      this[key] = entry._id;
+      clearTimeout(this.copiedTimer);
+      this.copiedTimer = setTimeout(() => {
+        this.copiedId = null;
+        this.copiedLinkId = null;
+      }, 1500);
+    },
+
     async copyEntry(entry) {
-      try {
-        await navigator.clipboard.writeText(entry.raw);
-        this.copiedId = entry._id;
-        clearTimeout(this.copiedTimer);
-        this.copiedTimer = setTimeout(() => {
-          if (this.copiedId === entry._id) {
-            this.copiedId = null;
-          }
-        }, 1500);
-      } catch (error) {
-        this.error = this.$t("periscope.clipboardError");
+      if (await this.writeClipboard(entry.raw)) {
+        this.flashCopied("copiedId", entry);
+      }
+    },
+
+    async copyLink(entry) {
+      const url = new URL(window.location.href);
+      url.search = "";
+      url.hash = "";
+      url.searchParams.set("file", this.selectedId);
+      url.searchParams.set("entry", entry.hash);
+
+      if (await this.writeClipboard(url.toString())) {
+        this.flashCopied("copiedLinkId", entry);
       }
     },
 
@@ -521,7 +785,27 @@ export default {
       if (!iso) {
         return "";
       }
-      return new Date(iso).toLocaleString(this.$panel.translation.code || "en");
+      return new Date(iso).toLocaleString(this.locale);
+    },
+
+    formatDay(ms) {
+      return new Intl.DateTimeFormat(this.locale, {
+        weekday: "long",
+        year: "numeric",
+        month: "long",
+        day: "numeric",
+      }).format(new Date(ms));
+    },
+
+    relativeTime(ms) {
+      const seconds = Math.round((ms - this.now) / 1000);
+      const [unit, size] =
+        RELATIVE_UNITS.find(([, unitSize]) => Math.abs(seconds) >= unitSize) ?? ["second", 1];
+
+      return new Intl.RelativeTimeFormat(this.locale, { numeric: "auto" }).format(
+        Math.round(seconds / size),
+        unit,
+      );
     },
   },
 };
@@ -649,6 +933,11 @@ export default {
   line-height: 1.4;
 }
 
+.k-log-viewer-content--busy {
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
+}
+
 .k-log-viewer-jump {
   position: absolute;
   bottom: 0.75rem;
@@ -705,12 +994,24 @@ export default {
   font-family: inherit;
 }
 
+.k-log-viewer-day {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 0.35rem 0.75rem;
+  background: var(--color-gray-800, #2a2a2a);
+  color: var(--color-gray-400, #aaa);
+  font-family: var(--font-sans, sans-serif);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
 .k-log-viewer-entry {
   position: relative;
   display: flex;
   align-items: flex-start;
   gap: 0.5rem;
-  padding: 0.35rem 2.25rem 0.35rem 0.75rem;
+  padding: 0.35rem 0.75rem;
   border-left: 3px solid transparent;
 }
 
@@ -724,6 +1025,11 @@ export default {
 
 .k-log-viewer-entry:hover {
   background: rgba(255, 255, 255, 0.04);
+}
+
+.k-log-viewer-entry--highlight,
+.k-log-viewer-entry--highlight:hover {
+  background: rgba(255, 214, 0, 0.14);
 }
 
 .k-log-viewer-level-icon {
@@ -752,6 +1058,16 @@ export default {
   margin-right: 0.5em;
 }
 
+.k-log-viewer-rel {
+  flex-shrink: 0;
+  color: var(--color-gray-500, #888);
+  font-family: var(--font-sans, sans-serif);
+  font-size: 0.7rem;
+  font-weight: 400;
+  white-space: nowrap;
+  margin-top: 0.1rem;
+}
+
 .k-log-viewer-toggle {
   margin-top: 0.15rem;
   border: none;
@@ -764,10 +1080,25 @@ export default {
   padding: 0;
 }
 
-.k-log-viewer-copy {
+.k-log-viewer-actions {
   position: absolute;
   top: 0.25rem;
   right: 0.5rem;
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.125rem;
+  border-radius: var(--rounded, 4px);
+  background: var(--color-gray-800, #2a2a2a);
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.k-log-viewer-entry:hover .k-log-viewer-actions,
+.k-log-viewer-entry:focus-within .k-log-viewer-actions {
+  opacity: 1;
+}
+
+.k-log-viewer-action {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -779,15 +1110,9 @@ export default {
   background: rgba(255, 255, 255, 0.08);
   color: var(--color-gray-300, #ccc);
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.1s ease;
 }
 
-.k-log-viewer-entry:hover .k-log-viewer-copy {
-  opacity: 1;
-}
-
-.k-log-viewer-copy:hover {
+.k-log-viewer-action:hover {
   background: rgba(255, 255, 255, 0.16);
 }
 </style>
