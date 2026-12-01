@@ -20,11 +20,10 @@ const MAX_WINDOW = 8_000_000;
 
 /**
  * Reads the configured file and folder list and normalizes it into a flat
- * list of ['id' => string, 'label' => string, 'path' => string, 'minLevel' => ?string].
- * Rebuilt fresh on every request (including folder globs) - new daily log
- * files therefore show up without a restart.
+ * list of files. Rebuilt fresh on every request (including folder globs) -
+ * new daily log files therefore show up without a restart.
  *
- * @return array<int, array{id: string, label: string, path: string, minLevel: ?string}>
+ * @return array<int, array{id: string, label: string, path: string, minLevel: ?string, roles: ?array, clearable: ?bool}>
  */
 function configuredFiles(): array
 {
@@ -38,7 +37,7 @@ function configuredFiles(): array
 
         $path = $entry['path'] instanceof \Closure ? $entry['path']() : $entry['path'];
 
-        addFile($files, $usedIds, $entry['label'], $path, $entry['minLevel'] ?? null, $entry['id'] ?? null);
+        addFile($files, $usedIds, $entry['label'], $path, $entry, $entry['id'] ?? null);
     }
 
     foreach (kirby()->option('gearsdigital.periscope.folders', []) as $entry) {
@@ -61,7 +60,7 @@ function configuredFiles(): array
                 continue;
             }
 
-            addFile($files, $usedIds, $entry['label'] . ' – ' . basename($match), $match, $entry['minLevel'] ?? null);
+            addFile($files, $usedIds, $entry['label'] . ' – ' . basename($match), $match, $entry);
         }
     }
 
@@ -70,9 +69,10 @@ function configuredFiles(): array
 
 /**
  * Appends a file to $files with a unique, stable `id` (slug of the label,
- * numbered on collision).
+ * numbered on collision). Per-entry options (minLevel, roles, clearable)
+ * are taken from the file/folder config entry.
  */
-function addFile(array &$files, array &$usedIds, string $label, string $path, ?string $minLevel, ?string $id = null): void
+function addFile(array &$files, array &$usedIds, string $label, string $path, array $entry = [], ?string $id = null): void
 {
     $id     = $id ?? Str::slug($label);
     $unique = $id;
@@ -82,10 +82,12 @@ function addFile(array &$files, array &$usedIds, string $label, string $path, ?s
     $usedIds[] = $unique;
 
     $files[] = [
-        'id'       => $unique,
-        'label'    => $label,
-        'path'     => $path,
-        'minLevel' => $minLevel,
+        'id'        => $unique,
+        'label'     => $label,
+        'path'      => $path,
+        'minLevel'  => $entry['minLevel'] ?? null,
+        'roles'     => isset($entry['roles']) ? array_values(array_map('strval', (array)$entry['roles'])) : null,
+        'clearable' => isset($entry['clearable']) ? (bool)$entry['clearable'] : null,
     ];
 }
 
@@ -105,6 +107,75 @@ function canAccessLogs(?User $user): bool
 
     return $permissions->for('access', 'panel') === true
         && $permissions->for('access', 'log-viewer', true) === true;
+}
+
+/**
+ * Per-file role restriction (`roles` option). Admins always have access.
+ */
+function canSeeFile(array $file, ?User $user): bool
+{
+    if (($file['roles'] ?? null) === null) {
+        return true;
+    }
+
+    if ($user === null) {
+        return false;
+    }
+
+    return $user->isAdmin() || in_array($user->role()->name(), $file['roles'], true);
+}
+
+/**
+ * The configured files the given user is allowed to see.
+ *
+ * @return array<int, array>
+ */
+function accessibleFiles(?User $user): array
+{
+    if (canAccessLogs($user) === false) {
+        return [];
+    }
+
+    return array_values(array_filter(configuredFiles(), fn (array $file) => canSeeFile($file, $user)));
+}
+
+/**
+ * Whether the user may truncate this file: the file (or the global config)
+ * must be marked `clearable`, the user's role needs the plugin permission
+ * `gearsdigital.periscope.clear` (admins have it by default), and the file
+ * must be a writable, uncompressed file.
+ */
+function canClear(array $file, ?User $user): bool
+{
+    $clearable = $file['clearable'] ?? kirby()->option('gearsdigital.periscope.clearable', false);
+
+    return $clearable === true
+        && $user !== null
+        // A custom admin blueprint without `permissions` doesn't get plugin
+        // permissions automatically, so admins are allowed explicitly.
+        && ($user->isAdmin() || $user->role()->permissions()->for('gearsdigital.periscope', 'clear') === true)
+        && is_file($file['path'])
+        && is_writable($file['path'])
+        && isGzip($file['path']) === false;
+}
+
+/**
+ * Truncates a log file in place (not delete + recreate, so ownership and
+ * permissions stay and writers using O_APPEND, like PHP/Monolog, simply
+ * continue at the new end).
+ */
+function clearFile(string $path): bool
+{
+    $handle = @fopen($path, 'c');
+    if ($handle === false) {
+        return false;
+    }
+
+    $cleared = flock($handle, LOCK_EX) && ftruncate($handle, 0);
+    flock($handle, LOCK_UN);
+    fclose($handle);
+
+    return $cleared;
 }
 
 /**

@@ -3,56 +3,24 @@
 namespace Gearsdigital\Periscope;
 
 use Kirby\Cms\App as Kirby;
+use Kirby\Exception\Exception;
 use Kirby\Exception\NotFoundException;
 use Kirby\Exception\PermissionException;
 use Kirby\Http\Response;
 use Kirby\Toolkit\Str;
 
 require_once __DIR__ . '/lib/helpers.php';
+require_once __DIR__ . '/lib/alerts.php';
 
 /**
- * Custom panel view ("Logs" menu item) that displays a list of log files
- * defined via config.
- *
- * Configuration in site/config/config*.php:
- *
- *   'gearsdigital.periscope' => [
- *       'files' => [
- *           ['label' => 'PHP Errors', 'path' => '/var/log/php_errorlog'],
- *           // Overridable per file, see 'minLevel' below:
- *           ['label' => 'Spam Guard', 'path' => '...', 'minLevel' => 'warning'],
- *       ],
- *       // Whole folders instead of single files: useful for daily rotating
- *       // logs (e.g. johannschopplich/kirbylog writes one file per day).
- *       // Every file in the folder matching 'pattern' (glob, default
- *       // '*.log') becomes its own selectable log entry
- *       // ("<label> – <filename>"), newest first. Re-read on every
- *       // request, so a new file shows up without a restart.
- *       'folders' => [
- *           [
- *               'label'    => 'Kirbylog',
- *               'path'     => fn () => kirby()->root('logs'),
- *               'pattern'  => '*.log', // optional
- *               'minLevel' => 'warning', // optional, same as 'files'
- *           ],
- *       ],
- *       // Minimum level from which entries are shown at all (global,
- *       // overridable per file/folder via 'minLevel' above). Anything
- *       // below is discarded server-side before it ever reaches the
- *       // browser - not just a UI filter. Values (descending severity):
- *       // 'critical', 'error', 'warning', 'notice', 'info', 'debug'.
- *       // null = no filter.
- *       'minLevel' => 'error',
- *   ],
- *
- * `path` can be a string or a closure (closure needed when the path depends
- * on kirby() - see johannschopplich/kirbylog's README, same problem: kirby()
- * isn't ready yet while config.php is being loaded).
+ * Custom panel view ("Logs" menu item) that displays log files defined via
+ * config. See README.md for all options.
  *
  * Important for security: the frontend only ever sends an `id`, never a
- * path. The actual path comes exclusively from the server config (see
- * resolveFile() in lib/helpers.php) - so arbitrary file reads via the panel
- * API are ruled out.
+ * path. The actual path comes exclusively from the server config, filtered
+ * by what the current user may see (see accessibleFiles() and
+ * resolveFile() in lib/helpers.php) - so arbitrary file reads via the
+ * panel API are ruled out.
  *
  * Log entries are split into individual entries server-side (see
  * parseEntries() in lib/helpers.php), rather than cut off by physical line
@@ -75,6 +43,16 @@ Kirby::plugin('gearsdigital/periscope', [
         'defaultEntries' => 200,
         'maxEntries'     => 2000,
         'minLevel'       => null,
+        'badge'          => 'error',
+        'clearable'      => false,
+        'notify'         => null,
+        'stateRoot'      => null,
+    ],
+
+    // Plugin permission `gearsdigital.periscope.clear` - off for every role
+    // except admins, enable per role in its blueprint.
+    'permissions' => [
+        'clear' => false,
     ],
 
     'areas' => [
@@ -82,21 +60,66 @@ Kirby::plugin('gearsdigital/periscope', [
             return [
                 'label' => t('periscope.logs', 'Logs'),
                 'icon'  => 'terminal',
-                'menu'  => true,
+                // Appends the number of unseen errors to the menu label. A
+                // failure here must never break the Panel, so it falls back
+                // to the plain menu item.
+                'menu'  => function () {
+                    try {
+                        $user  = kirby()->user();
+                        $total = $user !== null ? array_sum(unseenCounts($user, accessibleFiles($user))) : 0;
+                    } catch (\Throwable) {
+                        $total = 0;
+                    }
+
+                    if ($total === 0) {
+                        return true;
+                    }
+
+                    return [
+                        'text'  => t('periscope.logs', 'Logs') . ' (' . ($total > 99 ? '99+' : $total) . ')',
+                        'title' => str_replace('{count}', (string)$total, t('periscope.unseenErrors', '{count} new errors')),
+                    ];
+                },
                 'link'  => 'log-viewer',
                 'views' => [
                     [
                         'pattern' => 'log-viewer',
                         'action'  => function () {
+                            $user  = kirby()->user();
+                            $files = accessibleFiles($user);
+
+                            try {
+                                $unseen = $user !== null ? unseenCounts($user, $files) : [];
+                            } catch (\Throwable) {
+                                $unseen = [];
+                            }
+
+                            // Deep link (?file=…&entry=…&q=…&level=…), validated
+                            // here so the client only gets values it can use.
+                            $file  = get('file');
+                            $entry = get('entry');
+                            $level = get('level');
+                            $query = get('q');
+
                             return [
                                 'component' => 'k-periscope-view',
                                 'title'     => t('periscope.logs', 'Logs'),
                                 'props'     => [
                                     'files' => array_map(
-                                        fn (array $file) => ['id' => $file['id'], 'label' => $file['label']],
-                                        configuredFiles()
+                                        fn (array $file) => [
+                                            'id'     => $file['id'],
+                                            'label'  => $file['label'],
+                                            'unseen' => $unseen[$file['id']] ?? 0,
+                                        ],
+                                        $files
                                     ),
                                     'defaultEntries' => (int)kirby()->option('gearsdigital.periscope.defaultEntries', 200),
+                                    'initial'        => [
+                                        'file'  => is_string($file) && in_array($file, array_column($files, 'id'), true) ? $file : null,
+                                        'entry' => is_string($entry) && preg_match('/^[a-f0-9]{16}$/', $entry) ? $entry : null,
+                                        'level' => is_string($level) && in_array($level, LEVELS, true) ? $level : null,
+                                        'q'     => is_string($query) ? mb_substr($query, 0, 200) : '',
+                                    ],
                                 ],
                             ];
                         },
@@ -112,20 +135,20 @@ Kirby::plugin('gearsdigital/periscope', [
                 // No 'auth' via the standard API authentication: that also
                 // enforces an X-CSRF header on top of the session, which a
                 // plain browser download link (<a href> instead of the
-                // panel's $api fetch) can't send. A plain session check is
-                // enough here instead - identical to the panel access
-                // permission, just without the CSRF requirement, as is
-                // common for real file downloads (cf. login.php/system.php
-                // in Kirby core).
+                // panel's $api fetch) can't send. The session-based check
+                // below is the same access check as the other routes, just
+                // without the CSRF requirement, as is common for real file
+                // downloads (cf. login.php/system.php in Kirby core).
                 'pattern' => 'log-viewer/files/(:any)/download',
                 'method'  => 'GET',
                 'auth'    => false,
                 'action'  => function (string $id) {
-                    if (canAccessLogs(kirby()->user()) === false) {
+                    $user = kirby()->user();
+                    if (canAccessLogs($user) === false) {
                         throw new PermissionException(t('periscope.accessDenied', 'Access denied.'));
                     }
 
-                    $file = resolveFile($id);
+                    $file = resolveFile($id, accessibleFiles($user));
                     $path = $file['path'];
 
                     if (is_file($path) === false || is_readable($path) === false) {
@@ -138,104 +161,81 @@ Kirby::plugin('gearsdigital/periscope', [
                 },
             ],
             [
-                'pattern' => 'log-viewer/files/(:any)',
-                'method'  => 'GET',
+                'pattern' => 'log-viewer/files/(:any)/clear',
+                'method'  => 'POST',
                 'action'  => function (string $id) {
-                    // The area permission (`access.log-viewer`) only hides the
-                    // menu and view - the API has to check it as well.
-                    if (canAccessLogs(kirby()->user()) === false) {
+                    $user = kirby()->user();
+                    if (canAccessLogs($user) === false) {
                         throw new PermissionException(t('periscope.accessDenied', 'Access denied.'));
                     }
 
-                    $file = resolveFile($id);
+                    $file = resolveFile($id, accessibleFiles($user));
+
+                    if (canClear($file, $user) === false) {
+                        throw new PermissionException(t('periscope.notClearable', 'This log file cannot be cleared.'));
+                    }
+
+                    if (clearFile($file['path']) === false) {
+                        throw new Exception(t('periscope.clearFailed', 'The log file could not be cleared.'));
+                    }
+
+                    markSeen($user, $file);
+
+                    return ['status' => 'ok'];
+                },
+            ],
+            [
+                'pattern' => 'log-viewer/files/(:any)',
+                'method'  => 'GET',
+                'action'  => function (string $id) {
+                    $user = kirby()->user();
+                    if (canAccessLogs($user) === false) {
+                        throw new PermissionException(t('periscope.accessDenied', 'Access denied.'));
+                    }
+
+                    $file = resolveFile($id, accessibleFiles($user));
                     $path = $file['path'];
 
+                    clearstatcache(true, $path);
                     $exists   = is_file($path);
                     $readable = $exists && is_readable($path);
-
                     $limit    = clampEntries((int)get('limit', kirby()->option('gearsdigital.periscope.defaultEntries', 200)));
                     // Raw text of the oldest entry the client already has, or
-                    // null for the newest window. Anchoring on content
-                    // instead of a position counted from the file's end
-                    // means a file that keeps growing between requests can't
-                    // shift what "the next page" points at (see
-                    // entryIndexBefore() in lib/helpers.php).
+                    // null for the newest window (see readEntries()).
                     $before   = get('before');
+                    $before   = is_string($before) ? $before : null;
                     $minLevel = $file['minLevel'] ?? kirby()->option('gearsdigital.periscope.minLevel');
+                    $query    = trim((string)get('q', ''));
+                    $query    = $query === '' ? null : mb_substr($query, 0, 200);
+                    $period   = (int)get('period', 0);
+                    $since    = $period > 0 ? time() - $period : null;
 
-                    $entries = [];
-                    $hasMore = false;
+                    $result = ['entries' => [], 'hasMore' => false];
 
                     if ($readable) {
-                        // Rough estimate of how many bytes need to be read
-                        // for the requested depth (~4 KB/entry), hard-capped.
-                        // ponytail: heuristic instead of exact re-reading -
-                        // may be too tight for very large single entries
-                        // (e.g. huge JSON dumps), in which case the 8 MB
-                        // upper bound simply kicks in.
-                        $maxBytes   = max(200_000, $limit * 4_000);
-                        $anchorLost = false;
+                        $result = readEntries($path, $limit, $before, $minLevel, $query, $since);
 
-                        do {
-                            $chunk   = readTailChunk($path, $maxBytes);
-                            $entries = parseEntries($chunk['text'], $chunk['truncated']);
-
-                            // Server-side level filter: discards entries below
-                            // the minimum level for good before counting/pagination
-                            // kick in - not just a UI filter, the client never
-                            // sees them.
-                            if ($minLevel !== null) {
-                                $minSeverity = levelSeverity($minLevel);
-                                $entries     = array_values(array_filter(
-                                    $entries,
-                                    fn (array $e) => levelSeverity($e['level']) <= $minSeverity
-                                ));
+                        // Opening a file (not paging back) counts as having seen it.
+                        if ($before === null) {
+                            try {
+                                markSeen($user, $file);
+                            } catch (\Throwable) {
+                                // The unseen counter is a convenience - never fail the request for it.
                             }
-
-                            if ($before === null) {
-                                break;
-                            }
-
-                            $cut = entryIndexBefore($entries, $before);
-                            if ($cut !== null) {
-                                $entries = array_slice($entries, 0, $cut);
-                                break;
-                            }
-
-                            // Anchor not found in this window yet - either the
-                            // whole file has been read (nothing left before
-                            // it, so treat as "no more") or the window needs
-                            // to grow to reach further back, up to the 8 MB
-                            // cap. If even that isn't enough, we can't tell
-                            // where "before" ends without risking already-
-                            // shown entries reappearing, so give up cleanly
-                            // rather than risk returning duplicates.
-                            if ($chunk['truncated'] === false || $maxBytes >= 8_000_000) {
-                                $entries    = [];
-                                $anchorLost = true;
-                                break;
-                            }
-
-                            $maxBytes = min(8_000_000, $maxBytes * 4);
-                        } while (true);
-
-                        // Entries beyond what's returned now, further back in
-                        // the current window or because it was cut off
-                        // before reaching the start of the file.
-                        $hasMore = $anchorLost ? false : (count($entries) > $limit || $chunk['truncated']);
-                        $entries = array_slice($entries, max(0, count($entries) - $limit));
+                        }
                     }
 
                     return [
-                        'id'       => $file['id'],
-                        'label'    => $file['label'],
-                        'exists'   => $exists,
-                        'readable' => $readable,
-                        'modified' => $exists ? date('c', filemtime($path)) : null,
-                        'size'     => $exists ? filesize($path) : null,
-                        'minLevel' => $minLevel,
-                        'entries'  => $entries,
-                        'hasMore'  => $hasMore,
+                        'id'        => $file['id'],
+                        'label'     => $file['label'],
+                        'exists'    => $exists,
+                        'readable'  => $readable,
+                        'modified'  => $exists ? date('c', filemtime($path)) : null,
+                        'size'      => $exists ? filesize($path) : null,
+                        'minLevel'  => $minLevel,
+                        'clearable' => canClear($file, $user),
+                        'entries'   => array_map(presentEntry(...), $result['entries']),
+                        'hasMore'   => $result['hasMore'],
                     ];
                 },
             ],

@@ -3,7 +3,8 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../vendor/autoload.php';
-require_once __DIR__ . '/../lib/helpers.php';
+// Registers the plugin (options, permissions, commands) and loads lib/*.php
+require_once __DIR__ . '/../index.php';
 
 // Kirby registers Whoops per App instance; PHPUnit flags leftover handlers as risky.
 Kirby\Cms\App::$enableWhoops = false;
