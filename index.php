@@ -55,6 +55,8 @@ Kirby::plugin('gearsdigital/periscope', [
         'clear' => false,
     ],
 
+    'commands' => require __DIR__ . '/lib/commands.php',
+
     'areas' => [
         'log-viewer' => function () {
             return [
